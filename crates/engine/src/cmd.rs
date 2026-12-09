@@ -18,6 +18,7 @@ pub mod macros;
 pub mod pivot;
 pub mod print;
 pub mod python;
+pub mod quick_analysis;
 pub mod review;
 pub mod sheet;
 pub mod slicer;
@@ -187,6 +188,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(forecast::specs());
         v.extend(analysis::specs());
         v.extend(print::specs());
+        v.extend(quick_analysis::specs());
         v
     })
 }
@@ -378,6 +380,18 @@ pub struct Ctx<'a> {
     /// The command applied sheet protection itself (row/column inserts and deletes the
     /// protection allows), so cells it shifts aren't refused as edits of locked cells.
     pub protection_checked: bool,
+    /// A table grew, so its structured references cover more cells: the dependency graph is built
+    /// again before the usual recalculation of what the changed cells feed (only the edited
+    /// formulas in manual mode). The edit isn't structural, so legacy arrays are still checked.
+    pub rebuild_deps: bool,
+    /// Cells a growing table took in without editing them: formulas reading the table (ROWS,
+    /// COUNTBLANK, SUM…) recalculate through them in automatic mode, but a formula already in one
+    /// is not an edit, so manual mode leaves it for F9.
+    pub grown: Vec<gridcraft_calc::Key>,
+    /// The command enters data (typing, setValues, fill, paste): the cells it filled next to a
+    /// table grow it. Other commands that rewrite or move cells (sort, Format Painter, checkboxes)
+    /// leave tables as they are.
+    pub entry: bool,
     /// The structural edits the command made, in order (the sheet's name, the edit), as
     /// references were rewritten for them.
     pub edits: Vec<(String, gridcraft_formula::adjust::Edit)>,
@@ -387,6 +401,7 @@ pub(crate) fn edit<R>(s: &mut Session, f: impl FnOnce(&mut Ctx) -> Result<R>) ->
     let d = s.doc_mut()?;
     commit(d, |cx| {
         let r = f(cx)?;
+        crate::tables::auto_expand_tables(cx);
         crate::tables::sync_headers(cx);
         Ok(r)
     })
@@ -394,6 +409,45 @@ pub(crate) fn edit<R>(s: &mut Session, f: impl FnOnce(&mut Ctx) -> Result<R>) ->
 
 fn wall_clock() -> std::time::Duration {
     std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default()
+}
+
+/// What every recalculation ends with before its workbook is published (an edit, Calculate Now,
+/// opening a book). PivotTables an older GridCraft saved take today's field names once their
+/// source can be read, and `again` recalculates what reads a report renamed (given a cell of
+/// each). Last, each linked control takes its cell's final value.
+///
+/// That recalculation can reach another older PivotTable's headers: one whose source it made
+/// readable, or one renamed from values it has since changed, which is put back (and what
+/// read it is recalculated with the names it has again). Putting one back can change another's
+/// headers in turn, so every rename this call kept is checked again after each such
+/// recalculation. Renaming repeats until a pass renames nothing, at most once more than there
+/// are PivotTables, which a chain of reports reading each other needs; a header that reads its
+/// own report could otherwise go on changing.
+pub(crate) fn finish_recalc(wb: &mut Workbook, mut again: impl FnMut(&mut Workbook, &[Key])) {
+    let mut passes = wb.sheets.iter().map(|sh| sh.pivots.len()).sum::<usize>() + 1;
+    let mut kept = Vec::new();
+    loop {
+        let renamed = crate::pivot::migrate_staged(wb);
+        if renamed.is_empty() {
+            break;
+        }
+        again(wb, &crate::pivot::reports(&renamed));
+        passes -= 1;
+        if passes == 0 {
+            break;
+        }
+        kept.extend(renamed);
+        // Each check keeps fewer renames than it is given, or puts none back, so this ends.
+        loop {
+            let back;
+            (back, kept) = crate::pivot::undo_stale(wb, std::mem::take(&mut kept));
+            if back.is_empty() {
+                break;
+            }
+            again(wb, &back);
+        }
+    }
+    controls::sync_linked_values(wb);
 }
 
 pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>) -> Result<R> {
@@ -411,9 +465,12 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         fit_rows: Vec::new(),
         protection_checked: false,
         edits: Vec::new(),
+        rebuild_deps: false,
+        grown: Vec::new(),
+        entry: false,
     };
     let r = f(&mut ctx)?;
-    let Ctx { mut wb, mut changed, structural, recalc_all, mut fit_rows, protection_checked, edits, .. } = ctx;
+    let Ctx { mut wb, mut changed, structural, recalc_all, mut fit_rows, protection_checked, edits, rebuild_deps, grown, .. } = ctx;
     // Equations whose source changed (or that arrived without a layout, as from a paste) are
     // laid out here, so painting only ever reads the cache.
     wb.refresh_equations();
@@ -444,10 +501,19 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     }
     if structural || recalc_all {
         d.calc.recalc_all(&mut wb);
+    } else if rebuild_deps {
+        d.calc.rebuild(&wb);
+        if wb.calc.mode == gridcraft_model::CalcMode::Manual || grown.is_empty() {
+            d.calc.cells_changed(&mut wb, &changed);
+        } else {
+            let mut seeds = changed.clone();
+            seeds.extend(grown);
+            d.calc.cells_changed(&mut wb, &seeds);
+        }
     } else if !changed.is_empty() {
         d.calc.cells_changed(&mut wb, &changed);
     }
-    controls::sync_linked_values(&mut wb);
+    finish_recalc(&mut wb, |wb, renamed| d.calc.cells_changed(wb, renamed));
     if let Some(t0) = t0 {
         eprintln!("commit: + recalc {:?}", since(t0));
     }
